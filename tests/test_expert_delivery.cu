@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 using namespace ninfer;
 namespace {
 
@@ -926,9 +928,49 @@ __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, c
 // With every miss on the CPU, only the profile and the tier's rounds fill the cache. Wide calls
 // (`routed` ten of the sixteen experts) leave the CPU its share too and bring in no other layer's
 // bank.
+// NINFER_EXPERT_MAP after cpu_share's calls: every expert's count is the routes the calls gave it,
+// and the three sums are the delivery's own.
+int map_matches(const std::filesystem::path& file, const ExpertDeliveryStats& stats, int routed) {
+    std::ifstream in(file, std::ios::binary);
+    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
+    constexpr std::size_t kCells = std::size_t(kLayers) * kExperts * 3;
+    if (bytes.size() != 64 + kCells * 8 || std::memcmp(bytes.data(), "NINFXMAP", 8) != 0) { return 1; }
+    std::uint32_t facts[4];
+    std::uint64_t calls = 0, sums[3]{};
+    std::vector<std::uint64_t> cells(kCells);
+    std::memcpy(facts, bytes.data() + 8, 16);
+    std::memcpy(&calls, bytes.data() + 24, 8);
+    std::memcpy(cells.data(), bytes.data() + 64, kCells * 8);
+    int bad = facts[0] != 1 || facts[1] != kLayers || facts[2] != kExperts ||
+              facts[3] != std::uint32_t(getpid()) || calls != stats.requests;
+    for (int l = 0; l < kLayers; ++l) {
+        for (int e = 0; e < kExperts; ++e) {
+            std::uint64_t want = 0, got = 0;
+            for (int iteration = 0; iteration < 8; ++iteration) {
+                for (int p = 0; p < kPairs; ++p) { want += (iteration + p % routed) % kExperts == e; }
+            }
+            for (int where = 0; where < 3; ++where) {
+                const auto n = cells[(std::size_t(l) * kExperts + e) * 3 + where];
+                got += n;
+                sums[where] += n;
+            }
+            bad += got != want;
+        }
+    }
+    bad += sums[0] != stats.pair_hits || sums[2] != stats.cpu_pairs ||
+           sums[0] + sums[1] + sums[2] != stats.pairs;
+    std::printf("expert map calls=%llu cached=%llu copied=%llu cpu=%llu of %llu bad=%d %s\n",
+                (unsigned long long)calls, (unsigned long long)sums[0], (unsigned long long)sums[1],
+                (unsigned long long)sums[2], (unsigned long long)stats.pairs, bad, bad ? "FAIL" : "PASS");
+    return bad;
+}
+
 // `captured`: every layer's call replays from a graph of its own.
 int cpu_share(DeviceContext& device, bool disk, double share, const std::filesystem::path& path,
               int routed = 6, std::uint64_t staging_bytes = 0, bool captured = false) {
+    const auto map = path / "expert-map";
+    setenv("NINFER_EXPERT_MAP", map.c_str(), 1);
+    struct MapOff { ~MapOff() { unsetenv("NINFER_EXPERT_MAP"); } } map_off;
     Fixture fixture(disk, path);
     PairEcho echo;
     ExpertDeliveryOptions options;
@@ -1013,6 +1055,7 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     failures.copy_to_host(&bad, 8);
     cpu_pairs.copy_to_host(&computed, 8);
     const auto stats = delivery.stats();
+    if (map_matches(map, stats, routed) != 0) { return 1; }
     // Seeded experts 0..2 of layer 0 serve six routed experts' calls; with every miss on the CPU,
     // more hits come only from slots a round filled (narrow calls teach the tier, wide ones do not).
     const bool wide = 2 * routed >= kExperts;
@@ -1749,6 +1792,26 @@ int main(int argc, char** argv) {
                 std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(path);
         struct Cleanup { std::filesystem::path path; ~Cleanup() { std::filesystem::remove_all(path); } } cleanup{path};
+        if (argc == 2 && std::string(argv[1]) == "--map-only") {
+            int failures = 0;
+            for (const bool kernel : {false, true}) {
+                copy_kernel = kernel;
+                for (const double share : {0.5, 1.0}) {
+                    for (const int routed : {6, 10}) { failures += cpu_share(device, false, share, path, routed); }
+                }
+            }
+            const bool cleaned = !std::filesystem::exists(path / "expert-map");
+            // A path that is someone else's file: left alone, and the delivery runs without a map.
+            const auto other = path / "expert-map";
+            { std::ofstream(other) << "not a map"; }
+            setenv("NINFER_EXPERT_MAP", other.c_str(), 1);
+            failures += run(device, false, 6ULL << 20, path);
+            unsetenv("NINFER_EXPERT_MAP");
+            std::string kept;
+            { std::ifstream in(other); std::getline(in, kept); }
+            std::printf("map removed on exit=%d other file kept=%d\n", cleaned, kept == "not a map");
+            return failures || !cleaned || kept != "not a map";
+        }
         if (argc == 2 && std::string(argv[1]) == "--no-ready-wait") {
             return failure_control(device, path, true);
         }

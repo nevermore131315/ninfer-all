@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -168,8 +169,14 @@ public:
     void set_lora(std::uint32_t sequence, std::span<const float> scales,
                   const std::array<std::uint64_t, 2>& key);
     std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
+    // `between`: called between the layers of a call that holds borrowed rows (kLendTokens or more
+    // beside an elastic expert cache), with the share of the call's layers since the last time. It
+    // may run any other sequence's work of kept_tokens a call at most; not `seq`'s. A call that
+    // cannot borrow, or that takes an image, runs through.
+    using Between = std::function<void(double share)>;
+    static constexpr std::uint32_t kLendTokens = 512;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, const Between* between = nullptr);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
                const LogitRows& take);
     void forward_branches(std::uint32_t seq, std::span<const std::int32_t> tokens,

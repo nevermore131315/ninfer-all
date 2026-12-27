@@ -36,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -328,6 +329,13 @@ struct Core : Products {
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    // Between the layers of a prompt call (Executor::Between): `lends` while a call that is to be
+    // interrupted runs, which then borrows its workspace whatever its width; `pause` what step()
+    // leaves run() to call after a layer. An event a layer bounds how far the host runs ahead of
+    // the device, so that a request that arrives meanwhile waits for a layer or two.
+    const Executor::Between* lends = nullptr;
+    const std::function<void(double)>* pause = nullptr;
+    std::array<cudaEvent_t, 2> layer_done{};
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -889,6 +897,9 @@ struct Core : Products {
     }
 
     ~Core() {
+        for (cudaEvent_t event : layer_done) {
+            if (event) { (void)cudaEventDestroy(event); }
+        }
         if (growing) { (void)ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
@@ -1207,7 +1218,8 @@ struct Core : Products {
     // kept_tokens, the chunk's workspace after them.
     std::size_t borrowed_bytes(std::uint32_t n) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+        return std::size_t(n) * span_row +
+               (chunk > kept_tokens || lends ? scratch_bytes(chunk) : 0);
     }
 
     // A prompt call's borrowed memory, the first device's and every other device's, given back
@@ -1218,6 +1230,7 @@ struct Core : Products {
         Core& core;
         DeviceBuffer& borrowed;
         ~Loan() {
+            core.pause          = nullptr;
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
             try {
@@ -2568,6 +2581,9 @@ struct Core : Products {
             }
             if (!carries) { connect(residual, {}, n); }
         };
+        // The rows, the workspace and a carried write are borrowed memory no other call touches.
+        const bool pauses  = pause && span_rows && prompt_scratch && !image;
+        std::size_t passed = 0;
         keeps_decoded  = model.coded && n > chunk;
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
         fast_experts   = options.fast_prefill && prompting;
@@ -2580,6 +2596,13 @@ struct Core : Products {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                       limit - n + row + m);
+            }
+            if (pauses && ++passed < model.layers.size()) {
+                auto& done = layer_done[passed % 2];
+                if (!done) { CUDA_CHECK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming)); }
+                CUDA_CHECK(cudaEventRecord(done, stream));
+                if (passed > 1) { CUDA_CHECK(ninfer::wait_for_event(layer_done[(passed + 1) % 2])); }
+                (*pause)(1.0 / double(model.layers.size()));
             }
         }
         keeps_decoded  = false;
@@ -2694,7 +2717,7 @@ struct Core : Products {
         back(seq, seq.position + std::uint32_t(input.size()));
         DeviceBuffer borrowed;
         Loan loan{*this, borrowed};
-        if (borrows && input.size() > kept_tokens) {
+        if (borrows && (input.size() > kept_tokens || lends)) {
             borrowed = borrow_span(*delivery, borrowed_bytes(std::uint32_t(input.size())),
                                    launch_reserve());
             if (borrowed.p && !lend_peers(std::uint32_t(input.size()))) {
@@ -2711,7 +2734,7 @@ struct Core : Products {
                 step(slot, input.subspan(half), rows, first, verifies);
                 return;
             }
-            if (!borrowed.p && kept_tokens < options.prefill_chunk) {
+            if (!borrowed.p && input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
                 throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
                                             "of a prompt chunk; lower --prefill-chunk");
             }
@@ -2733,12 +2756,46 @@ struct Core : Products {
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
-            if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+            if (borrowed.p && (lends || std::min(n, int(options.prefill_chunk)) > int(kept_tokens))) {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
                                                       std::size_t(n) * span_row);
             }
+            std::function<void(double)> interrupt;
+            if (lends && borrowed.p) {
+                // The other call is one like any outside a prompt: it finds none of this one's
+                // memory or modes, and this one its own again, with the inputs the two share.
+                interrupt = [&, between = lends](double share) {
+                    const auto rows_of_call = std::exchange(span_rows, nullptr);
+                    const auto scratch_of   = std::exchange(prompt_scratch, nullptr);
+                    const auto pause_of     = std::exchange(pause, nullptr);
+                    const auto lends_of     = std::exchange(lends, nullptr);
+                    const std::array modes{std::exchange(prompting, false),
+                                           std::exchange(reads_ahead, false),
+                                           std::exchange(keeps_decoded, false),
+                                           std::exchange(integer_layers, false),
+                                           std::exchange(fast_experts, false)};
+                    (*between)(share);
+                    span_rows      = rows_of_call;
+                    prompt_scratch = scratch_of;
+                    pause          = pause_of;
+                    lends          = lends_of;
+                    prompting      = modes[0];
+                    reads_ahead    = modes[1];
+                    keeps_decoded  = modes[2];
+                    integer_layers = modes[3];
+                    fast_experts   = modes[4];
+                    if (model.mtp) {
+                        CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
+                                                   cudaMemcpyHostToDevice, stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), sizeof(at),
+                                               cudaMemcpyHostToDevice, stream));
+                };
+                pause = &interrupt;
+            }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
+            pause          = nullptr;
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
@@ -3199,11 +3256,19 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
     return (*impl_)([&](auto& p) { return p.sequences.at(slot).lora; });
 }
 
-void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t,
+                       const Between* between) {
     (*impl_)([&](auto& p) {
+        struct Reset {
+            decltype(p)& core;
+            ~Reset() {
+                core.prompting = false;
+                core.lends     = nullptr;
+            }
+        } reset{p};
         p.prompting = true;
+        p.lends     = p.borrows && input.size() >= kLendTokens ? between : nullptr;
         p.prompt(slot, input, rows);
-        p.prompting = false;
     });
 }
 

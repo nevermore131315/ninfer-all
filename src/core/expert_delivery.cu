@@ -22,6 +22,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -33,6 +35,11 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ninfer {
 
@@ -290,6 +297,93 @@ __global__ void split_routes(const std::int32_t* ids, std::uint32_t pairs, int e
     }
 }
 
+// NINFER_EXPERT_MAP=FILE (in /dev/shm): every expert's routes as they run, for a viewer in another
+// process. FILE is this header, then running 64-bit counts [layer][expert][3]: the routes the cache
+// served, those the GPU got after a miss, those the CPU computed. They sum to pair_hits, the rest
+// of pairs, and cpu_pairs of ExpertDeliveryStats. Each start makes a new file and a clean exit
+// removes it. A viewer must never cost an answer: any failure here only leaves the map off.
+class ExpertMap {
+public:
+    struct Header {
+        char magic[8];
+        std::uint32_t version, layers, experts, pid;
+        std::uint64_t calls, reserved[4];
+    };
+    static_assert(sizeof(Header) == 64);
+    static constexpr char kMagic[9] = "NINFXMAP";
+
+    static std::unique_ptr<ExpertMap> open(std::size_t layers, std::size_t experts) {
+        const char* path = std::getenv("NINFER_EXPERT_MAP");
+        if (path == nullptr || *path == '\0' || taken.exchange(true)) { return nullptr; }
+        std::unique_ptr<ExpertMap> map(new ExpertMap(path));
+        if (map->create(layers, experts)) { return map; }
+        std::fprintf(stderr, "expert map: cannot use %s, running without it\n", path);
+        return nullptr;
+    }
+    ~ExpertMap() {
+        if (header != nullptr) {
+            struct stat now {};
+            if (::stat(path.c_str(), &now) == 0 && now.st_ino == inode) { ::unlink(path.c_str()); }
+            ::munmap(header, bytes);
+        }
+        taken = false;
+    }
+    ExpertMap(const ExpertMap&) = delete;
+    ExpertMap& operator=(const ExpertMap&) = delete;
+
+    // Only the service thread writes; a reader sees whole counts, some a call newer than others.
+    void add(std::size_t layer, std::size_t expert, int where, std::uint32_t routes) noexcept {
+        std::atomic_ref count(counts[(layer * header->experts + expert) * 3 + std::size_t(where)]);
+        count.store(count.load(std::memory_order_relaxed) + routes, std::memory_order_relaxed);
+    }
+    void end_call() noexcept {
+        std::atomic_ref calls(header->calls);
+        calls.store(calls.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+
+private:
+    explicit ExpertMap(const char* file) : path(file) {}
+    bool create(std::size_t layers, std::size_t experts) {
+        // Replace only a map: a path that names anything else stays as it is.
+        if (const int old = ::open(path.c_str(), O_RDONLY | O_CLOEXEC); old >= 0) {
+            char magic[8]{};
+            const bool ours = ::read(old, magic, 8) == 8 && std::memcmp(magic, kMagic, 8) == 0;
+            ::close(old);
+            if (!ours || ::unlink(path.c_str()) != 0) { return false; }
+        }
+        const int file = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (file < 0) { return false; }
+        bytes = sizeof(Header) + layers * experts * 3 * sizeof(std::uint64_t);
+        struct stat made {};
+        // The pages are taken now, so a full /dev/shm fails here and not under a later count.
+        void* at = ::posix_fallocate(file, 0, off_t(bytes)) == 0 && ::fstat(file, &made) == 0
+                       ? ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, file, 0)
+                       : MAP_FAILED;
+        ::close(file);
+        if (at == MAP_FAILED) {
+            ::unlink(path.c_str());
+            return false;
+        }
+        inode  = made.st_ino;
+        header = static_cast<Header*>(at);
+        counts = reinterpret_cast<std::uint64_t*>(header + 1);
+        header->version = 1;
+        header->layers  = std::uint32_t(layers);
+        header->experts = std::uint32_t(experts);
+        header->pid     = std::uint32_t(::getpid());
+        std::atomic_thread_fence(std::memory_order_release);
+        std::memcpy(header->magic, kMagic, 8); // last: a reader takes a file without it as not ready
+        return true;
+    }
+
+    inline static std::atomic<bool> taken{false}; // one delivery a process: the first
+    std::string path;
+    std::size_t bytes = 0;
+    ino_t inode       = 0;
+    Header* header    = nullptr;
+    std::uint64_t* counts = nullptr;
+};
+
 } // namespace
 
 struct ExpertDelivery::Impl {
@@ -517,6 +611,7 @@ struct ExpertDelivery::Impl {
     mutable std::mutex mutex;
     std::exception_ptr failure;
     ExpertDeliveryStats counters;
+    std::unique_ptr<ExpertMap> map; // NINFER_EXPERT_MAP; null: off
     ExpertDeliveryMemory allocation;
     bool released = false;
     bool all_resident = false;
@@ -985,6 +1080,9 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaEventCreateWithFlags(&round_staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreate(&copies_begun));
             CUDA_CHECK(cudaEventCreate(&copies_done));
+            std::size_t widest = 0;
+            for (const auto& layer : layers) { widest = std::max(widest, layer.source.experts.size()); }
+            map     = ExpertMap::open(layers.size(), widest);
             service = std::thread([this] { run(); });
         } catch (...) {
             for (auto& part : parts) { if (part.copied) { cudaEventDestroy(part.copied); } }
@@ -2541,6 +2639,13 @@ struct ExpertDelivery::Impl {
             const double copy_us = 1e3 * double(milliseconds);
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
+        }
+        if (map) {
+            for (std::size_t e = 0; e < std::size_t(experts); ++e) {
+                if (!call_routed[e]) { continue; }
+                map->add(li, e, (needed[e] & kHit) ? 0 : call_cpu[e] ? 2 : 1, call_count[e]);
+            }
+            map->end_call();
         }
         delta.service_seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();

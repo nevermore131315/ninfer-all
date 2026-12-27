@@ -54,8 +54,10 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -165,6 +167,7 @@ struct SequenceCore<Instance>::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    bool user_turn  = false; // PreparedPromptData::user_turn
     bool saw_tool_call = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
@@ -366,6 +369,36 @@ struct SequenceCore<Instance>::Impl {
     static constexpr std::uint32_t kMinSharedPiece = 64;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    // NINFER_INTERLEAVE_PROMPTS=1, with several sequences: a prompt step lets the other requests
+    // run between its layers (between_layers()) where the executor can (Executor::Between), so
+    // that they do not wait out a span of seconds. The decode rounds that a step otherwise waits
+    // for are then spread over its layers.
+    const bool interleaves_prompts = [] {
+        const char* value = std::getenv("NINFER_INTERLEAVE_PROMPTS");
+        return value != nullptr && value[0] == '1';
+    }();
+    // A prompt with this much left or less is read between another's layers, in steps of
+    // kBetweenStep, which need no borrowed memory.
+    static constexpr std::uint32_t kBetweenPrompt = 8192, kBetweenStep = 2048;
+    // NINFER_KEEP_FORKS=1, with several sequences: a user's message that continues a sequence, from
+    // its live state or its checkpoint, first leaves an image of that place in the store. A second
+    // request may continue the same conversation (a review of a chat beside the chat); the recurrent
+    // state cannot go back, so without the image whichever comes second reads the whole conversation
+    // again. A tool's result continues only its own run and keeps none.
+    const bool keeps_forks = [] {
+        const char* value = std::getenv("NINFER_KEEP_FORKS");
+        return value != nullptr && value[0] == '1';
+    }();
+    bool between      = false; // inside another request's prompt step
+    double rounds_due = 0;     // decode rounds the layers so far have earned
+    // Below kShortStep tokens the others run once the reading has had the device this long: a pause
+    // costs it the experts it was bringing in ahead, which a short step would pay at each layer.
+    static constexpr std::uint32_t kShortStep = 4096;
+    const std::chrono::milliseconds short_every{[] {
+        const char* value = std::getenv("NINFER_INTERLEAVE_SHORT_MS");
+        return value != nullptr ? std::atoi(value) : 0;
+    }()};
+    Clock::time_point read_from{};
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -1297,6 +1330,7 @@ struct SequenceCore<Instance>::Impl {
             const std::uint32_t anchored =
                 same ? prefix_reuse(slot.anchor, slot.anchor_media, r) : 0;
             const auto [image, from_store] = find_stored(r);
+            const bool leaves_fork         = keeps_forks && slots.size() > 1 && r.user_turn;
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
             // sequence taken back there, when its rings still hold that position's window: the
@@ -1331,6 +1365,9 @@ struct SequenceCore<Instance>::Impl {
                     r.reuse_path = path;
                 }
             } else if (anchored > live) {
+                if (leaves_fork) {
+                    store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path);
+                }
                 if (slot.fed != slot.anchor && !slot.disposable &&
                     slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
@@ -1341,6 +1378,9 @@ struct SequenceCore<Instance>::Impl {
                 reused       = anchored;
                 r.reuse_path = slot.anchor_path;
             } else if (live > 0) {
+                if (leaves_fork && !slot.disposable) {
+                    store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
+                }
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
@@ -1418,7 +1458,8 @@ struct SequenceCore<Instance>::Impl {
                 prefilling = slot.request;
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
+        if (prefilling && (!decoding || interleaves(*prefilling, prefill_step_tokens(*prefilling)) ||
+                           decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
                 shared_prefill_step(prefilling);
@@ -1429,6 +1470,68 @@ struct SequenceCore<Instance>::Impl {
         decode_run += decode_run != UINT32_MAX;
         decode_step();
         return true;
+    }
+
+    // Whether a step of `n` of the request's prompt tokens lets the others run between its layers.
+    [[nodiscard]] bool interleaves(const Request& r, std::uint32_t n) const {
+        if constexpr (requires { typename Instance::Executor::Between; }) {
+            return interleaves_prompts && !between && slots.size() > 1 && plain_prompt(r) &&
+                   r.media.empty() && n >= Instance::Executor::kLendTokens;
+        }
+        return false;
+    }
+
+    // Between two layers of a prompt step of `n` tokens of `reading`, whose sequence is not to be
+    // touched: requests that came meanwhile are admitted, a short prompt advances a step, and the
+    // decoding requests run the rounds that `share` of the step earns them.
+    void between_layers(const Request& reading, std::uint32_t n, double share) {
+        rounds_due += share * double(prefill_delay(decode_rounds_per_prefill,
+                                                   instance.executor->options().prefill_chunk, n));
+        if (n < kShortStep && Clock::now() - read_from < short_every) { return; }
+        between = true;
+        struct Leave {
+            bool& flag;
+            Clock::time_point& from;
+            ~Leave() {
+                flag = false;
+                from = Clock::now();
+            }
+        } leave{between, read_from};
+        bool waiting = false;
+        {
+            std::lock_guard lock(queue_mutex);
+            if (stopping) { return; }
+            waiting = !pending.empty();
+        }
+        if (waiting && admit()) { publish_stats(); }
+        std::shared_ptr<Request> prompt;
+        for (const Slot& slot : slots) {
+            const auto& other = slot.request;
+            if (!other || other.get() == &reading || other->decoding || !plain_prompt(*other) ||
+                !other->media.empty() ||
+                other->prompt_tokens.size() - other->prefilled > kBetweenPrompt ||
+                !prefills_before(*other, reading)) {
+                continue;
+            }
+            if (!prompt || prefills_before(*other, *prompt)) { prompt = other; }
+        }
+        if (prompt) {
+            try {
+                prefill_step(prompt);
+            } catch (...) { fail(prompt, std::current_exception()); }
+        }
+        for (; rounds_due >= 1; rounds_due -= 1) {
+            const bool decoding = std::any_of(slots.begin(), slots.end(), [&](const Slot& slot) {
+                return slot.request && slot.request->decoding &&
+                       (!slot.request->awaiting_sample || mask_ready(*slot.request));
+            });
+            if (!decoding) {
+                rounds_due = 0;
+                break;
+            }
+            decode_step();
+        }
+        check_progress();
     }
 
     // The prompt tokens the request's next prefill step computes: with host or disk experts the
@@ -1444,7 +1547,8 @@ struct SequenceCore<Instance>::Impl {
         // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
         if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
         std::uint32_t until = prefill_state_at(r);
-        return std::min(instance.executor->prompt_step(), until - r.prefilled);
+        return std::min(between ? kBetweenStep : instance.executor->prompt_step(),
+                        until - r.prefilled);
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
@@ -1819,8 +1923,17 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
-                             prefill_state_at(r));
+            const std::uint32_t rows = r.prefilled + n < prompt_n ? 0U : 1U;
+            if constexpr (requires { typename Instance::Executor::Between; }) {
+                read_from = Clock::now();
+                const typename Instance::Executor::Between others = [&](double share) {
+                    between_layers(r, n, share);
+                };
+                executor.forward(r.slot, chunk, rows, prefill_state_at(r),
+                                 interleaves(r, n) ? &others : nullptr);
+            } else {
+                executor.forward(r.slot, chunk, rows, prefill_state_at(r));
+            }
             NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -3580,6 +3693,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
                               !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
+        request->user_turn  = data.user_turn;
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;
         request->anchor_at  = prompt_n;
