@@ -212,6 +212,7 @@ struct Core : Products {
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
+    bool replay_needs_driver = false;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
     // layer, from a delivery and cache of its own or, with the experts on the devices, from its
     // piece of the banks (Model::pieces). Rank 0 routes a call, sends its latent inputs and routes
@@ -838,6 +839,7 @@ struct Core : Products {
             // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt
             // of 57,000 tokens once waited for them forever.
             transport.copy_kernel = copy_kernel_default(options.cuda_graphs, !holders.empty());
+            replay_needs_driver   = !*transport.copy_kernel;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
                 throw std::invalid_argument(
@@ -2698,8 +2700,23 @@ struct Core : Products {
         step(slot, input, rows, first);
     }
 
+    // A replay can wait for the service to submit copies. A first kernel launch in the next
+    // piece can wait for that replay while loading a module and block the service's CUDA calls.
+    // Prompt bookkeeping and branch restores can also submit work. The last call of a decode
+    // or verification batch stays asynchronous, as do graphs that copy their own misses.
+    // (Upstream 3d7fd6818, #1564/#1577.)
+    void drain_replay() {
+        if (replay_needs_driver) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+    }
+
+    void replay(DecodeGraphExecutable& graph, bool more_work) {
+        settle_experts();
+        graph.launch(stream);
+        if (more_work) { drain_replay(); }
+    }
+
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
-              bool verifies = false) {
+              bool verifies = false, bool more_work = true) {
         auto& seq = sequences.at(slot);
         if (input.size() > options.prefill_chunk && input.size() <= span_tokens &&
             seq.next_image < seq.items.size()) {
@@ -2731,7 +2748,7 @@ struct Core : Products {
                 // rows it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(input.size(), options.prefill_chunk);
                 step(slot, input.first(half), 0);
-                step(slot, input.subspan(half), rows, first, verifies);
+                step(slot, input.subspan(half), rows, first, verifies, more_work);
                 return;
             }
             if (!borrowed.p && input.size() > kept_tokens && kept_tokens < options.prefill_chunk) {
@@ -2752,8 +2769,7 @@ struct Core : Products {
             input.size() <= graphs[slot].plain.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
             seq.next_image == seq.items.size()) {
-            settle_experts();
-            (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
+            replay((seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1], more_work);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
             if (borrowed.p && (lends || std::min(n, int(options.prefill_chunk)) > int(kept_tokens))) {
@@ -2775,6 +2791,9 @@ struct Core : Products {
                                            std::exchange(integer_layers, false),
                                            std::exchange(fast_experts, false)};
                     (*between)(share);
+                    // The other request's last replay may still wait for its experts, and this
+                    // span's next layer launches kernels on the same stream.
+                    drain_replay();
                     span_rows      = rows_of_call;
                     prompt_scratch = scratch_of;
                     pause          = pause_of;
@@ -2828,7 +2847,7 @@ struct Core : Products {
             if (count < 2) { // the sequence alone, with its checks and graphs
                 i = first + 1;
                 step(slots[first], input.subspan(row, widths[first]), widths[first],
-                     std::uint32_t(row), verifies);
+                     std::uint32_t(row), verifies, i < slots.size());
                 row += widths[first];
                 continue;
             }
@@ -2857,8 +2876,7 @@ struct Core : Products {
                 }
             }
             if (pair && pair->ready()) {
-                settle_experts();
-                pair->launch(stream);
+                replay(*pair, i < slots.size());
             } else {
                 run(Parts(parts).first(count), n, limit, n, int(row));
             }
